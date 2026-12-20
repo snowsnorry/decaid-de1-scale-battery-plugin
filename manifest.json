@@ -1,0 +1,20 @@
+{
+  "id": "scale-battery.reaplugin",
+  "name": "Scale Battery",
+  "author": "Oleg Philippov",
+  "description": "Shows the connected scale's battery percentage directly below the Dose label in Streamline.",
+  "version": "0.1.2",
+  "apiVersion": 1,
+  "permissions": ["api", "emit", "network.websocket"],
+  "settings": {},
+  "api": [
+    { "id": "skin", "type": "http", "data": {} },
+    {
+      "id": "changed",
+      "type": "websocket",
+      "data": {
+        "what": { "type": "string", "description": "Only the skin answer changed." }
+      }
+    }
+  ]
+}

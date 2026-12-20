@@ -1,0 +1,16 @@
+{
+  "name": "scale-battery",
+  "version": "0.1.2",
+  "description": "A Decaid plugin that displays the scale battery level under the Dose label in Streamline.",
+  "license": "GPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/snowsnorry/decaid-de1-scale-battery-plugin.git"
+  },
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.js",
+    "test": "node --test test/*.test.js"
+  }
+}
