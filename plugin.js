@@ -3,97 +3,190 @@
 function createPlugin(host) {
   'use strict';
 
-  const url = 'ws://localhost:8080/ws/v1/scale/snapshot';
-  let battery = null;
+  const id = 'scale-battery.reaplugin';
+  const pluginsUrl = 'http://localhost:8080/api/v1/plugins';
   let session = null;
+  let battery = null;
+  let position = 'dose';
+  let inShot = false;
 
-  function update(value) {
+  async function read(url) {
+    const response = await fetch(url);
+    if (response.status !== 200) throw Error('Plugin read failed');
+    return response.json();
+  }
+
+  // Never query peers inside /skin: two plugins doing so could wait on each other.
+  async function findPosition(state, timeout) {
+    const plugins = await read(pluginsUrl);
+    if (!Array.isArray(plugins)) return 'dose';
+    for (const plugin of plugins) {
+      if (session !== state || state.timeout !== timeout) return 'dose';
+      if (plugin.id === id || !plugin.loaded || !Array.isArray(plugin.api) ||
+          !plugin.api.some(e => e?.id === 'skin' && e.type === 'http')) continue;
+      const skin = await read(pluginsUrl + '/' + encodeURIComponent(plugin.id) + '/skin');
+      if (skin?.version !== 1 || !Array.isArray(skin.surfaces) ||
+          skin.surfaces.some(s => s?.kind === 'shot-strip')) return 'dose';
+    }
+    return 'weight';
+  }
+
+  async function checkPosition(state) {
+    const deadline = new Promise(resolve => {
+      state.timeout = setTimeout(() => resolve('dose'), 5000);
+    });
+    let next;
+    try {
+      next = await Promise.race([findPosition(state, state.timeout), deadline]);
+    } catch {
+      next = 'dose';
+    }
+    if (session !== state) return;
+    clearTimeout(state.timeout);
+    state.timeout = null;
+    state.poll = setTimeout(() => checkPosition(state), 60000);
+    if (next === position) return;
+    position = next;
+    if (battery !== null) refresh();
+  }
+
+  function refresh() {
+    // The stock row adds Puck only during espresso. Subscribe only while replacing it.
+    if (position === 'weight' && battery !== null) {
+      if (!session.shot) {
+        session.shot = watch('machine/shotState', frame => {
+          const active = frame?.machineState === 'espresso' && frame.event !== 'terminal'
+            && frame.state !== 'finished' && frame.state !== 'idle';
+          if (inShot === active) return;
+          inShot = active;
+          host.emit('changed', { what: 'skin' });
+        });
+      }
+    } else if (session.shot) {
+      session.shot.stop();
+      session.shot = null;
+      inShot = false;
+    }
+    host.emit('changed', { what: 'skin' });
+  }
+
+  function update(frame) {
+    const value = frame && !frame.status ? frame.battery : null;
     const level = Number.isInteger(value) && value >= 0 && value <= 100 ? value : null;
     if (level === battery) return;
     battery = level;
-    // Weight arrives many times a second. Only refresh when the battery changes.
-    host.emit('changed', { what: 'skin' });
+    refresh();
+  }
+
+  function indicator() {
+    const icon = battery <= 20 ? '🪫' : '🔋';
+    const text = battery + '%';
+    if (position === 'dose') {
+      return {
+        id: 'scale-battery', kind: 'tile-line', tile: 'dose',
+        size: 'medium', text: icon + ' ' + text
+      };
+    }
+    return {
+      id: 'scale-battery', kind: 'shot-strip', show: 'always', layout: 'row',
+      cells: [
+        { cell: 'waterTemp', goal: false },
+        ...(inShot ? [{ cell: 'puckTemp', goal: false }] : []),
+        { cell: 'steamTemp' }, { cell: 'tank' }, { cell: 'clock' },
+        { cell: 'weight', goal: false, end: true },
+        { label: icon, text }
+      ]
+    };
   }
 
   function skin() {
     return {
       version: 1,
-      // Keep listening even when the scale is off and the slot is free.
       live: { endpoint: 'changed' },
-      surfaces: battery === null ? [] : [{
-        id: 'scale-battery',
-        kind: 'tile-line',
-        tile: 'dose',
-        size: 'medium',
-        text: (battery <= 20 ? '🪫' : '🔋') + ' ' + battery + '%'
-      }]
+      surfaces: battery === null ? [] : [indicator()]
     };
   }
 
-  function close(handle) {
-    // Decaid may already have released a failed or unloaded transport.
-    host.transport.close(handle).catch(() => {});
-  }
+  function watch(path, receive) {
+    const url = 'ws://localhost:8080/ws/v1/' + path;
+    let stopped = false;
+    let handle = null;
+    let timer = null;
+    let delay = 1000;
 
-  function retry(state) {
-    if (session !== state) return;
-    state.timer = setTimeout(() => connect(state), state.delay);
-    state.delay = Math.min(state.delay * 2, 30000);
-    update(null);
-  }
-
-  async function connect(state) {
-    if (session !== state) return;
-    try {
-      const { handle } = await host.transport.open({ kind: 'websocket', url });
-      if (session !== state) return close(handle);
-      state.handle = handle;
-      host.transport.onEvent(handle, event => {
-        if (session !== state || state.handle !== handle) return;
-        if (event.type === 'close' || event.type === 'error') {
-          state.handle = null;
-          if (event.type === 'error') close(handle);
-          retry(state);
-          return;
-        }
-        if (event.type !== 'data' || event.dataType !== 'text') return;
-        let frame;
-        try {
-          frame = JSON.parse(event.data);
-        } catch {
-          return;
-        }
-        if (!frame || typeof frame !== 'object') return;
-        state.delay = 1000;
-        // Both status messages start with no trusted reading. The same socket
-        // stays open across scale changes and sends new weight snapshots.
-        if (frame.status) update(null);
-        else update(frame.battery);
-      });
-    } catch {
-      if (session !== state) return;
-      if (state.handle !== null) close(state.handle);
-      state.handle = null;
-      retry(state);
+    function close() {
+      if (handle !== null) host.transport.close(handle).catch(() => {});
+      handle = null;
     }
+
+    function retry() {
+      timer = setTimeout(connect, delay);
+      delay = Math.min(delay * 2, 30000);
+      receive(null);
+    }
+
+    async function connect() {
+      if (stopped) return;
+      try {
+        const { handle: opened } = await host.transport.open({ kind: 'websocket', url });
+        handle = opened;
+        if (stopped) return close();
+        host.transport.onEvent(handle, event => {
+          if (stopped || handle !== opened) return;
+          if (event.type === 'close' || event.type === 'error') {
+            if (event.type === 'error') close();
+            handle = null;
+            retry();
+            return;
+          }
+          if (event.type !== 'data' || event.dataType !== 'text') return;
+          let frame;
+          try {
+            frame = JSON.parse(event.data);
+          } catch {
+            return;
+          }
+          if (!frame || typeof frame !== 'object') return;
+          delay = 1000;
+          receive(frame);
+        });
+      } catch {
+        if (stopped) return;
+        close();
+        retry();
+      }
+    }
+
+    return {
+      ready: connect(),
+      stop() {
+        stopped = true;
+        if (timer !== null) clearTimeout(timer);
+        close();
+      }
+    };
   }
 
   function stop() {
-    const state = session;
+    if (!session) return;
+    if (session.poll !== null) clearTimeout(session.poll);
+    if (session.timeout !== null) clearTimeout(session.timeout);
+    session.scale.stop();
+    session.shot?.stop();
     session = null;
     battery = null;
-    if (!state) return;
-    if (state.timer !== null) clearTimeout(state.timer);
-    if (state.handle !== null) close(state.handle);
+    position = 'dose';
+    inShot = false;
   }
 
   return {
-    id: 'scale-battery.reaplugin',
-    version: '0.1.2',
+    id,
+    version: '0.1.3',
     onLoad() {
       stop();
-      session = { handle: null, timer: null, delay: 1000 };
-      return connect(session);
+      session = { scale: watch('scale/snapshot', update), shot: null, poll: null, timeout: null };
+      checkPosition(session);
+      return session.scale.ready;
     },
     onUnload: stop,
     onEvent() {},

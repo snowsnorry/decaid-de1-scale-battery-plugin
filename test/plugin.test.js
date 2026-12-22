@@ -8,9 +8,15 @@ import { runInNewContext } from 'node:vm';
 const manifest = JSON.parse(readFileSync('manifest.json', 'utf8'));
 const source = readFileSync('plugin.js', 'utf8');
 
-function setup() {
+const base = 'http://localhost:8080/api/v1/plugins';
+const peer = { id: 'peer.reaplugin', loaded: true, api: [{ type: 'http', id: 'skin' }] };
+const ok = data => ({ status: 200, json: async () => data });
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+function setup(fetch = async () => { throw Error('offline'); }) {
   const timers = new Set();
   const createPlugin = runInNewContext(source + '\ncreatePlugin', {
+    fetch,
     setTimeout(callback, delay) {
       const timer = { callback, delay };
       timers.add(timer);
@@ -40,20 +46,21 @@ function setup() {
     assert.equal(reply.headers['Cache-Control'], 'no-store');
     return JSON.parse(reply.body);
   }
-  function send(frame) {
-    connections.at(-1).send({ type: 'data', dataType: 'text', data: JSON.stringify(frame) });
+  function send(frame, path = 'scale/snapshot') {
+    connections.findLast(c => c.url.endsWith(path)).send({ type: 'data', dataType: 'text', data: JSON.stringify(frame) });
   }
   async function retry(delay) {
-    assert.equal(timers.size, 1);
-    const [timer] = timers;
-    assert.equal(timer.delay, delay);
+    await settle();
+    const matching = [...timers].filter(timer => timer.delay === delay);
+    assert.equal(matching.length, 1);
+    const [timer] = matching;
     timers.delete(timer);
     await timer.callback();
   }
   return { plugin, skin, send, retry, transport, timers, events, connections, closed };
 }
 
-test('one read-only line below the Dose label, only while a percentage is available', async () => {
+test('when discovery fails, show one read-only line below Dose only with a percentage', async () => {
   const { plugin, skin, send, events, connections } = setup();
   assert.equal(plugin.id, manifest.id);
   assert.equal(plugin.version, manifest.version);
@@ -156,4 +163,140 @@ test('Streamline discovers the live endpoint and reserves only Dose / label', { 
   const entries = answer.surfaces.map(surface => ({ plugin: entry, surface }));
   assert.deepEqual(Object.keys(api.slotOwners(entries, () => null)), ['dose:label']);
   assert.equal(api.pushWants(events[0][1]).workflow, false);
+});
+
+test('free row preserves native cells, includes Puck during espresso and updates only on changes', async () => {
+  const calls = [];
+  const { plugin, skin, send, retry, events, connections, timers, closed } = setup(async url => {
+    calls.push(url);
+    if (url === base) return ok([
+      { ...manifest, loaded: true }, { ...peer, loaded: false, id: 'disabled' },
+      { ...peer, id: 'ws', api: [{ id: 'skin', type: 'websocket' }] }, peer
+    ]);
+    return ok({ version: 1, surfaces: [{ kind: 'tile-line' }] });
+  });
+  await plugin.onLoad();
+  await settle();
+  assert.deepEqual(calls, [base, base + '/peer.reaplugin/skin']);
+  assert.deepEqual(skin().surfaces, []);
+  assert.equal(events.length, 0);
+  for (let weight = 0; weight < 100; weight++) send({ weight, battery: 85 });
+  await settle();
+  assert.deepEqual(skin().surfaces, [{
+    id: 'scale-battery', kind: 'shot-strip', show: 'always', layout: 'row',
+    cells: [
+      { cell: 'waterTemp', goal: false }, { cell: 'steamTemp' }, { cell: 'tank' },
+      { cell: 'clock' }, { cell: 'weight', goal: false, end: true }, { label: '🔋', text: '85%' }
+    ]
+  }]);
+  assert.equal(calls.length, 2);
+  assert.equal(connections.length, 2);
+  await retry(60000);
+  assert.equal(events.length, 1);
+  for (let i = 0; i < 2; i++) send({ machineState: 'espresso', state: 'pouring' }, 'machine/shotState');
+  assert.equal(events.length, 2);
+  assert.equal(skin().surfaces[0].cells[1].cell, 'puckTemp');
+  send({ state: 'finished', machineState: 'idle' }, 'machine/shotState');
+  assert.equal(skin().surfaces[0].cells[1].cell, 'steamTemp');
+  for (const battery of [0, 20, 21, 100]) {
+    send({ battery });
+    assert.deepEqual(skin().surfaces[0].cells.at(-1), {
+      label: battery <= 20 ? '🪫' : '🔋', text: battery + '%'
+    });
+  }
+  send({ status: 'disconnected' });
+  assert.deepEqual(skin().surfaces, []);
+  assert.deepEqual(closed, ['2']);
+  plugin.onUnload();
+  assert.equal(timers.size, 0);
+});
+
+test('yield even to shot-only strips, then reclaim without another scale frame', async () => {
+  let loaded = true;
+  const { plugin, skin, send, retry, events, closed } = setup(async url => url === base
+    ? ok([{ ...peer, loaded }])
+    : ok({ version: 1, surfaces: [{ kind: 'shot-strip', show: 'shot' }] }));
+  await plugin.onLoad();
+  await settle();
+  send({ battery: 19 });
+  assert.equal(skin().surfaces[0].tile, 'dose');
+  loaded = false;
+  await retry(60000);
+  assert.equal(skin().surfaces[0].kind, 'shot-strip');
+  loaded = true;
+  await retry(60000);
+  assert.equal(skin().surfaces[0].text, '🪫 19%');
+  assert.deepEqual(closed, ['2']);
+  assert.equal(events.length, 3);
+  plugin.onUnload();
+});
+
+test('bad responses, errors and timeouts yield the row, ignoring late answers', async () => {
+  let response = ok({ version: 1, surfaces: [] });
+  const { plugin, skin, send, retry, timers } = setup(async url => url === base ? ok([peer]) : response);
+  await plugin.onLoad();
+  await settle();
+  send({ battery: 52 });
+  assert.equal(skin().surfaces[0].kind, 'shot-strip');
+  for (response of [{ status: 503 }, ok({}), ok({ version: 2, surfaces: [] }),
+    { status: 200, json: () => { throw SyntaxError(); } }]) {
+    await retry(60000);
+    assert.equal(skin().surfaces[0].tile, 'dose');
+  }
+  response = ok({ version: 1, surfaces: [] });
+  await retry(60000);
+  assert.equal(skin().surfaces[0].kind, 'shot-strip');
+  let finish;
+  response = new Promise(resolve => { finish = resolve; });
+  const poll = retry(60000);
+  await retry(5000);
+  await poll;
+  finish(ok({ version: 1, surfaces: [] }));
+  await settle();
+  assert.equal(skin().surfaces[0].tile, 'dose');
+  plugin.onUnload();
+  assert.equal(timers.size, 0);
+});
+
+test('discovery never blocks /skin and cannot change a new session after unload', async () => {
+  let finish;
+  let response = new Promise(resolve => { finish = resolve; });
+  const { plugin, skin, send, timers } = setup(() => response);
+  await plugin.onLoad();
+  send({ battery: 50 });
+  assert.equal(skin().surfaces[0].tile, 'dose');
+  plugin.onUnload();
+  assert.equal(timers.size, 0);
+  response = { status: 500 };
+  await plugin.onLoad();
+  send({ battery: 77 });
+  finish(ok([]));
+  await settle();
+  assert.equal(skin().surfaces[0].text, '🔋 77%');
+  plugin.onUnload();
+  assert.equal(timers.size, 0);
+});
+
+test('Streamline parses the entire row without taking the Dose slot', { skip: !upstream }, async () => {
+  const code = readFileSync(upstream, 'utf8').replace(/^export /gm, '');
+  const api = runInNewContext(code + '\n({ parseSkinAnswer, slotOwners })');
+  const { plugin, skin, send } = setup(async () => ok([]));
+  await plugin.onLoad();
+  await settle();
+  send({ battery: 20 });
+  const answer = api.parseSkinAnswer(skin());
+  assert.equal(answer.surfaces.length, 1);
+  const [surface] = answer.surfaces;
+  assert.equal(surface.kind, 'shot-strip');
+  assert.equal(surface.layout, 'row');
+  assert.equal(surface.show, 'always');
+  assert.equal(surface.cells.length, 6);
+  assert.equal(surface.cells.at(-2).cell, 'weight');
+  assert.equal(surface.cells.at(-2).end, true);
+  assert.equal(surface.cells.at(-2).noGoal, true);
+  assert.equal(surface.cells.at(-2).action, undefined);
+  assert.equal(surface.cells.at(-1).label, '🪫');
+  assert.equal(surface.cells.at(-1).text, '20%');
+  assert.deepEqual(Object.keys(api.slotOwners([{ plugin: manifest, surface }], () => null)), []);
+  plugin.onUnload();
 });

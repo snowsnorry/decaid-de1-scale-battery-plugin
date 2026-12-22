@@ -1,12 +1,12 @@
 # Scale Battery for Decaid
 
-Scale Battery shows the charge of your primary coffee scale directly below the **Dose** label on Streamline's **Brew** screen. The indicator leaves the dose controls free to use.
+Scale Battery shows your primary scale's battery percentage next to **Weight** on Streamline's **Brew** screen. If another loaded plugin requests the top row (`shot-strip`), even just during espresso, the indicator moves below **Dose** automatically.
 
 | Battery reading | Example |
 | --- | --- |
-| 21–100% | 🔋 67% |
+| 21–100% | 🔋 69% |
 | 0–20% | 🪫 12% |
-| Scale disconnected or charge unavailable | The line disappears. |
+| Scale disconnected or charge unavailable | The indicator disappears and the plugin releases the row. |
 
 ## Install via GitHub Release (recommended)
 
@@ -28,12 +28,12 @@ Download `scale-battery-<version>.zip` from **Assets** on the [latest release pa
 
 ## Compatibility and troubleshooting
 
-Scale Battery v0.1.2 was tested on a physical DE1 with an Acaia Lunar scale. Streamline displayed the scale's charge directly below **Dose**.
+Tested on a physical DE1 with an Acaia Lunar scale.
 
 The plugin targets [Decaid 0.9.5](https://github.com/decentespresso/decaid/blob/v0.9.5/doc/Plugins.md) and [Streamline 0.2.45](https://github.com/decentespresso/streamline-js/blob/v0.2.45/docs/plugin-surfaces.md). It also supports other scales whose Decaid driver includes an integer `battery` reading from 0 to 100 in the [primary scale stream](https://github.com/decentespresso/decaid/blob/v0.9.5/lib/src/controllers/scale_controller.dart#L406-L414).
 
 - **No indicator** — Check that the plugin is loaded and the scale is connected. Some scales report weight without reporting battery level.
-- **Unexpected position** — In **Settings → Skin → Plugin Surfaces**, assign Scale Battery to the line under the **Dose** label. Check whether another plugin already uses that line.
+- **Unexpected position** — Allow about a minute after loading or unloading another plugin. Scale Battery checks what other plugins declare, including rows hidden in Streamline settings. If a check fails or takes over five seconds, it uses **Dose** until a successful check. Check **Settings → Skin → Plugin Surfaces** for any overrides to the Dose line.
 - **Percentage stays the same** — The [Acaia driver](https://github.com/decentespresso/decaid/blob/v0.9.5/lib/src/models/device/impl/acaia/acaia_scale.dart#L663-L678) updates the charge when it receives a status packet. Weight readings can arrive more often.
 
 ## How it works
@@ -42,11 +42,13 @@ The plugin uses three Decaid permissions.
 
 | Permission | Purpose |
 | --- | --- |
-| `network.websocket` | Listen to `ws://localhost:8080/ws/v1/scale/snapshot` on the Decaid device. |
-| `api` | Serve the current indicator to Streamline through the `skin` endpoint. |
-| `emit` | Ask Streamline to refresh when the charge changes or the indicator appears or disappears. |
+| `network.websocket` | Read the primary scale snapshot and, while displaying the top row, follow `machine/shotState` to show Puck during espresso. |
+| `api` | Read the local plugin list and other loaded plugins' `skin` endpoints. Serve the current indicator through `skin`. |
+| `emit` | Ask Streamline to refresh when the visible readings or placement change. |
 
-Decaid handles Bluetooth. Scale Battery sends no commands to the machine or the scale. If the socket closes, the plugin clears the indicator and retries with a delay that grows from 1 to 30 seconds.
+The plugin checks for conflicts at startup and once a minute in the background. The top row uses Streamline's built-in readings and Weight tap handler. Streamline controls the styling and may shrink the row to fit.
+
+Decaid handles Bluetooth. Scale Battery sends no commands to the machine or the scale. If the scale socket closes, the plugin clears the indicator and retries with a delay that grows from 1 to 30 seconds.
 
 ## Build and test
 
@@ -57,7 +59,7 @@ npm test
 npm run build
 ```
 
-The build produces `dist/scale-battery-0.1.2.zip` containing `manifest.json`, `plugin.js` and `LICENSE`.
+The build produces `dist/scale-battery-<version>.zip` containing `manifest.json`, `plugin.js` and `LICENSE`.
 
 The tests simulate Decaid and scale readings. To verify placement with Streamline's own parser, run the tests with a trusted checkout of Streamline 0.2.45.
 
