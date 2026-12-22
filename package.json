@@ -1,6 +1,6 @@
 {
   "name": "scale-battery",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Shows the scale battery next to Weight in Streamline, or under Dose when another plugin needs the top row.",
   "license": "GPL-3.0-or-later",
   "repository": {

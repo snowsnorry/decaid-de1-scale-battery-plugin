@@ -167,7 +167,7 @@ test('Streamline discovers the live endpoint and reserves only Dose / label', { 
 
 test('free row preserves native cells, includes Puck during espresso and updates only on changes', async () => {
   const calls = [];
-  const { plugin, skin, send, retry, events, connections, timers, closed } = setup(async url => {
+  const { plugin, skin, send, events, connections, timers, closed } = setup(async url => {
     calls.push(url);
     if (url === base) return ok([
       { ...manifest, loaded: true }, { ...peer, loaded: false, id: 'disabled' },
@@ -176,6 +176,13 @@ test('free row preserves native cells, includes Puck during espresso and updates
     return ok({ version: 1, surfaces: [{ kind: 'tile-line' }] });
   });
   await plugin.onLoad();
+  await settle();
+  assert.deepEqual(calls, []);
+  send({ status: 'disconnected' });
+  await settle();
+  assert.equal(timers.size, 0);
+  assert.deepEqual(calls, []);
+  send({ status: 'connected' });
   await settle();
   assert.deepEqual(calls, [base, base + '/peer.reaplugin/skin']);
   assert.deepEqual(skin().surfaces, []);
@@ -191,7 +198,7 @@ test('free row preserves native cells, includes Puck during espresso and updates
   }]);
   assert.equal(calls.length, 2);
   assert.equal(connections.length, 2);
-  await retry(60000);
+  assert.equal(timers.size, 0);
   assert.equal(events.length, 1);
   for (let i = 0; i < 2; i++) send({ machineState: 'espresso', state: 'pouring' }, 'machine/shotState');
   assert.equal(events.length, 2);
@@ -207,55 +214,120 @@ test('free row preserves native cells, includes Puck during espresso and updates
   send({ status: 'disconnected' });
   assert.deepEqual(skin().surfaces, []);
   assert.deepEqual(closed, ['2']);
+  assert.equal(calls.length, 2);
+  assert.equal(timers.size, 0);
   plugin.onUnload();
   assert.equal(timers.size, 0);
 });
 
-test('yield even to shot-only strips, then reclaim without another scale frame', async () => {
+test('check once per connection, even if a snapshot arrives before the connected status', async () => {
   let loaded = true;
-  const { plugin, skin, send, retry, events, closed } = setup(async url => url === base
-    ? ok([{ ...peer, loaded }])
-    : ok({ version: 1, surfaces: [{ kind: 'shot-strip', show: 'shot' }] }));
+  let checks = 0;
+  const { plugin, skin, send, timers } = setup(async url => {
+    if (url !== base) return ok({ version: 1, surfaces: [{ kind: 'shot-strip', show: 'shot' }] });
+    checks++;
+    return ok([{ ...peer, loaded }]);
+  });
   await plugin.onLoad();
-  await settle();
+  send({ weight: 0 });
   send({ battery: 19 });
+  send({ status: 'connected' });
+  await settle();
   assert.equal(skin().surfaces[0].tile, 'dose');
   loaded = false;
-  await retry(60000);
+  send({ weight: 1 });
+  send({ battery: 20 });
+  send({ status: 'connected' });
+  await settle();
+  assert.equal(skin().surfaces[0].text, '🪫 20%');
+  assert.equal(checks, 1);
+  assert.equal(timers.size, 0);
+  send({ status: 'disconnected' });
+  send({ status: 'connected' });
+  send({ battery: 20 });
+  await settle();
   assert.equal(skin().surfaces[0].kind, 'shot-strip');
+  assert.equal(checks, 2);
+  assert.equal(timers.size, 0);
   loaded = true;
-  await retry(60000);
-  assert.equal(skin().surfaces[0].text, '🪫 19%');
-  assert.deepEqual(closed, ['2']);
-  assert.equal(events.length, 3);
+  send({ status: 'disconnected' });
+  send({ status: 'connected' });
+  send({ battery: 20 });
+  await settle();
+  assert.equal(skin().surfaces[0].tile, 'dose');
+  assert.equal(checks, 3);
   plugin.onUnload();
 });
 
-test('bad responses, errors and timeouts yield the row, ignoring late answers', async () => {
-  let response = ok({ version: 1, surfaces: [] });
-  const { plugin, skin, send, retry, timers } = setup(async url => url === base ? ok([peer]) : response);
+test('a connected status replayed on plugin load triggers discovery before the first weight', async () => {
+  let checks = 0;
+  const { plugin, transport, send, skin, timers } = setup(async () => { checks++; return ok([]); });
+  const register = transport.onEvent;
+  transport.onEvent = (handle, listener) => {
+    register(handle, listener);
+    if (handle === '1') send({ status: 'connected' });
+  };
   await plugin.onLoad();
   await settle();
-  send({ battery: 52 });
+  assert.equal(checks, 1);
+  assert.deepEqual(skin().surfaces, []);
+  send({ battery: 55 });
   assert.equal(skin().surfaces[0].kind, 'shot-strip');
+  assert.equal(checks, 1);
+  assert.equal(timers.size, 0);
+  plugin.onUnload();
+});
+
+test('disconnect invalidates an unfinished check before a new one starts on the same socket', async () => {
+  let finish;
+  let response = new Promise(resolve => { finish = resolve; });
+  const { plugin, skin, send, timers } = setup(() => response);
+  await plugin.onLoad();
+  send({ status: 'connected' });
+  assert.equal(timers.size, 1);
+  send({ status: 'disconnected' });
+  assert.equal(timers.size, 0);
+  response = ok([]);
+  send({ status: 'connected' });
+  send({ battery: 52 });
+  await settle();
+  assert.equal(skin().surfaces[0].kind, 'shot-strip');
+  finish({ status: 503 });
+  await settle();
+  assert.equal(skin().surfaces[0].kind, 'shot-strip');
+  assert.equal(timers.size, 0);
+  plugin.onUnload();
+});
+
+test('failed or timed-out checks stay on Dose until reconnect and ignore late answers', async () => {
+  let response;
+  let checks = 0;
+  const { plugin, skin, send, retry, timers } = setup(async url => {
+    if (url !== base) return response;
+    checks++;
+    return ok([peer]);
+  });
+  await plugin.onLoad();
   for (response of [{ status: 503 }, ok({}), ok({ version: 2, surfaces: [] }),
     { status: 200, json: () => { throw SyntaxError(); } }]) {
-    await retry(60000);
+    send({ status: 'connected' });
+    send({ battery: 52 });
+    await settle();
     assert.equal(skin().surfaces[0].tile, 'dose');
+    assert.equal(timers.size, 0);
+    send({ status: 'disconnected' });
   }
-  response = ok({ version: 1, surfaces: [] });
-  await retry(60000);
-  assert.equal(skin().surfaces[0].kind, 'shot-strip');
   let finish;
   response = new Promise(resolve => { finish = resolve; });
-  const poll = retry(60000);
+  send({ battery: 52 });
   await retry(5000);
-  await poll;
   finish(ok({ version: 1, surfaces: [] }));
   await settle();
+  send({ battery: 53 });
   assert.equal(skin().surfaces[0].tile, 'dose');
-  plugin.onUnload();
+  assert.equal(checks, 5);
   assert.equal(timers.size, 0);
+  plugin.onUnload();
 });
 
 test('discovery never blocks /skin and cannot change a new session after unload', async () => {
@@ -282,8 +354,8 @@ test('Streamline parses the entire row without taking the Dose slot', { skip: !u
   const api = runInNewContext(code + '\n({ parseSkinAnswer, slotOwners })');
   const { plugin, skin, send } = setup(async () => ok([]));
   await plugin.onLoad();
-  await settle();
   send({ battery: 20 });
+  await settle();
   const answer = api.parseSkinAnswer(skin());
   assert.equal(answer.surfaces.length, 1);
   const [surface] = answer.surfaces;

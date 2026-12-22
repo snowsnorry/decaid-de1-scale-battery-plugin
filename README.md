@@ -1,6 +1,6 @@
 # Scale Battery for Decaid
 
-Scale Battery shows your primary scale's battery percentage next to **Weight** on Streamline's **Brew** screen. If another loaded plugin requests the top row (`shot-strip`), even just during espresso, the indicator moves below **Dose** automatically.
+Scale Battery shows your primary scale's battery percentage next to **Weight** on Streamline's **Brew** screen. If another loaded plugin requests the top row (`shot-strip`) when the scale connects, even just for espresso, the indicator appears below **Dose**.
 
 | Battery reading | Example |
 | --- | --- |
@@ -33,7 +33,7 @@ Tested on a physical DE1 with an Acaia Lunar scale.
 The plugin targets [Decaid 0.9.5](https://github.com/decentespresso/decaid/blob/v0.9.5/doc/Plugins.md) and [Streamline 0.2.45](https://github.com/decentespresso/streamline-js/blob/v0.2.45/docs/plugin-surfaces.md). It also supports other scales whose Decaid driver includes an integer `battery` reading from 0 to 100 in the [primary scale stream](https://github.com/decentespresso/decaid/blob/v0.9.5/lib/src/controllers/scale_controller.dart#L406-L414).
 
 - **No indicator** — Check that the plugin is loaded and the scale is connected. Some scales report weight without reporting battery level.
-- **Unexpected position** — Allow about a minute after loading or unloading another plugin. Scale Battery checks what other plugins declare, including rows hidden in Streamline settings. If a check fails or takes over five seconds, it uses **Dose** until a successful check. Check **Settings → Skin → Plugin Surfaces** for any overrides to the Dose line.
+- **Unexpected position** — After loading or unloading another plugin, reconnect the scale or reload Scale Battery to check the row again. The check includes rows hidden in Streamline settings. If it fails or takes over five seconds, Scale Battery uses **Dose** for this connection. Check **Settings → Skin → Plugin Surfaces** for any overrides to the Dose line.
 - **Percentage stays the same** — The [Acaia driver](https://github.com/decentespresso/decaid/blob/v0.9.5/lib/src/models/device/impl/acaia/acaia_scale.dart#L663-L678) updates the charge when it receives a status packet. Weight readings can arrive more often.
 
 ## How it works
@@ -46,7 +46,7 @@ The plugin uses three Decaid permissions.
 | `api` | Read the local plugin list and other loaded plugins' `skin` endpoints. Serve the current indicator through `skin`. |
 | `emit` | Ask Streamline to refresh when the visible readings or placement change. |
 
-The plugin checks for conflicts at startup and once a minute in the background. The top row uses Streamline's built-in readings and Weight tap handler. Streamline controls the styling and may shrink the row to fit.
+Scale Battery checks for conflicts once when the primary scale connects, including when the plugin starts with a scale already connected. It keeps that position until the scale disconnects or the plugin reloads. Changes in weight or charge do not trigger another check. The top row uses Streamline's built-in readings and Weight tap handler. Streamline controls the styling and may shrink the row to fit.
 
 Decaid handles Bluetooth. Scale Battery sends no commands to the machine or the scale. If the scale socket closes, the plugin clears the indicator and retries with a delay that grows from 1 to 30 seconds.
 

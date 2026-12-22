@@ -7,7 +7,7 @@ function createPlugin(host) {
   const pluginsUrl = 'http://localhost:8080/api/v1/plugins';
   let session = null;
   let battery = null;
-  let position = 'dose';
+  let connection = null;
   let inShot = false;
 
   async function read(url) {
@@ -17,11 +17,11 @@ function createPlugin(host) {
   }
 
   // Never query peers inside /skin: two plugins doing so could wait on each other.
-  async function findPosition(state, timeout) {
+  async function findPosition(current) {
     const plugins = await read(pluginsUrl);
     if (!Array.isArray(plugins)) return 'dose';
     for (const plugin of plugins) {
-      if (session !== state || state.timeout !== timeout) return 'dose';
+      if (connection !== current || current.timeout === null) return 'dose';
       if (plugin.id === id || !plugin.loaded || !Array.isArray(plugin.api) ||
           !plugin.api.some(e => e?.id === 'skin' && e.type === 'http')) continue;
       const skin = await read(pluginsUrl + '/' + encodeURIComponent(plugin.id) + '/skin');
@@ -31,28 +31,31 @@ function createPlugin(host) {
     return 'weight';
   }
 
-  async function checkPosition(state) {
-    const deadline = new Promise(resolve => {
-      state.timeout = setTimeout(() => resolve('dose'), 5000);
-    });
+  async function checkPosition(current) {
+    // Keep Dose for this connection if discovery fails or takes too long.
+    current.timeout = setTimeout(() => { current.timeout = null; }, 5000);
     let next;
     try {
-      next = await Promise.race([findPosition(state, state.timeout), deadline]);
+      next = await findPosition(current);
     } catch {
       next = 'dose';
     }
-    if (session !== state) return;
-    clearTimeout(state.timeout);
-    state.timeout = null;
-    state.poll = setTimeout(() => checkPosition(state), 60000);
-    if (next === position) return;
-    position = next;
+    if (connection !== current || current.timeout === null) return;
+    clearTimeout(current.timeout);
+    current.timeout = null;
+    if (next === current.position) return;
+    current.position = next;
     if (battery !== null) refresh();
+  }
+
+  function disconnect() {
+    if (connection && connection.timeout !== null) clearTimeout(connection.timeout);
+    connection = null;
   }
 
   function refresh() {
     // The stock row adds Puck only during espresso. Subscribe only while replacing it.
-    if (position === 'weight' && battery !== null) {
+    if (battery !== null && connection.position === 'weight') {
       if (!session.shot) {
         session.shot = watch('machine/shotState', frame => {
           const active = frame?.machineState === 'espresso' && frame.event !== 'terminal'
@@ -73,6 +76,17 @@ function createPlugin(host) {
   function update(frame) {
     const value = frame && !frame.status ? frame.battery : null;
     const level = Number.isInteger(value) && value >= 0 && value <= 100 ? value : null;
+    if (!frame || frame.status === 'disconnected') {
+      disconnect();
+    } else if (!connection) {
+      // Decaid replays the connection status on load. A snapshot can arrive first.
+      const snapshot = !frame.status && (Number.isFinite(frame.weight) || level !== null);
+      if (frame.status !== 'connected' && !snapshot) return;
+      connection = { position: 'dose', timeout: null };
+      checkPosition(connection);
+    } else if (frame.status) {
+      return;
+    }
     if (level === battery) return;
     battery = level;
     refresh();
@@ -81,7 +95,7 @@ function createPlugin(host) {
   function indicator() {
     const icon = battery <= 20 ? '🪫' : '🔋';
     const text = battery + '%';
-    if (position === 'dose') {
+    if (connection.position === 'dose') {
       return {
         id: 'scale-battery', kind: 'tile-line', tile: 'dose',
         size: 'medium', text: icon + ' ' + text
@@ -169,23 +183,20 @@ function createPlugin(host) {
 
   function stop() {
     if (!session) return;
-    if (session.poll !== null) clearTimeout(session.poll);
-    if (session.timeout !== null) clearTimeout(session.timeout);
+    disconnect();
     session.scale.stop();
     session.shot?.stop();
     session = null;
     battery = null;
-    position = 'dose';
     inShot = false;
   }
 
   return {
     id,
-    version: '0.1.3',
+    version: '0.1.4',
     onLoad() {
       stop();
-      session = { scale: watch('scale/snapshot', update), shot: null, poll: null, timeout: null };
-      checkPosition(session);
+      session = { scale: watch('scale/snapshot', update), shot: null };
       return session.scale.ready;
     },
     onUnload: stop,
